@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -120,18 +121,11 @@ async function ensureCache(): Promise<void> {
   }
 }
 
-// Create MCP server
-const server = new Server(
-  {
-    name: 'mcp-toggl',
-    version: VERSION,
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
-);
+// The MCP server is built per-connection by createServer() (see bottom of file),
+// so the shared HTTP service can spin up a fresh stateless server per request.
+// The module-level `cache` singleton is shared across all of them (kept warm in
+// one process). The two request handlers below are standalone consts wired up
+// inside createServer().
 
 // Define tool schemas
 const tools: Tool[] = [
@@ -607,12 +601,12 @@ const tools: Tool[] = [
 ];
 
 // Handle tool listing
-server.setRequestHandler(ListToolsRequestSchema, async () => {
+const listToolsHandler = async () => {
   return { tools };
-});
+};
 
 // Handle tool calls
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+const callToolHandler = async (request: any) => {
   const { name, arguments: args } = request.params;
   
   try {
@@ -1241,16 +1235,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }]
     };
   }
-});
+};
 
-// Start the server
+// Build a fresh MCP server with the tool handlers wired up. The module-level
+// `cache` singleton is shared across all servers (kept warm in one process).
+// Used by both the stdio entry (below) and the shared HTTP service.
+export function createServer(): Server {
+  const server = new Server(
+    { name: 'mcp-toggl', version: VERSION },
+    { capabilities: { tools: {} } }
+  );
+  server.setRequestHandler(ListToolsRequestSchema, listToolsHandler);
+  server.setRequestHandler(CallToolRequestSchema, callToolHandler);
+  return server;
+}
+
+// Stdio entry point — fallback / for direct `node dist/index.js` use.
+// The shared HTTP service (http-server.ts) is the primary, multi-session transport.
 async function main() {
+  const server = createServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('Toggl MCP server running');
 }
 
-main().catch((error) => {
-  console.error('Server error:', error);
-  process.exit(1);
-});
+// Only run the stdio server when this file is the entry point, not when
+// imported by http-server.ts.
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().catch((error) => {
+    console.error('Server error:', error);
+    process.exit(1);
+  });
+}
